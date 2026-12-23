@@ -67,7 +67,9 @@ const KOKORO_VOICES = [
 type Settings = {
   accent: Accent;
   ears: 'browser' | 'whisper'; // browser = Edge/Chrome cloud recognition, live + fast
-  lang: 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN' | 'pt-BR';
+  lang: 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN' | 'pt-BR' | 'ko-KR';
+  // Only with lang ko-KR: 'ko' = answer in Korean, 'en-ko' = English (Ultron's voice) + [KO] translation
+  koReply: 'ko' | 'en-ko';
   engine: 'ultron' | 'browser' | 'kokoro';
   browserVoice: string; // '' = best British voice available
   kokoroVoice: string;
@@ -88,6 +90,7 @@ const DEFAULTS: Settings = {
   accent: 'ultron',
   ears: 'browser',
   lang: 'en-IN',
+  koReply: 'ko',
   engine: 'ultron',
   browserVoice: '',
   kokoroVoice: 'bm_george',
@@ -152,7 +155,15 @@ function systemPrompt(s: Settings, brief = false): string {
       ? 'Reply in one to three short spoken sentences.'
       : 'Reply thoroughly but conversationally, in short spoken sentences.';
   const language =
-    s.lang === 'pt-BR'
+    s.lang === 'ko-KR'
+      ? s.koReply === 'en-ko'
+        ? // ultron_brain.py looks for "[KO]" here and repeats the format after tool use.
+          'The user speaks Korean: understand it and reply in English. Then, on a new line, write [KO] ' +
+          'followed by a natural Korean translation of your whole reply in Hangul, in polite speech (존댓말). ' +
+          'Always: the English first, the [KO] line last. Only the English is read aloud.'
+        : 'The user speaks Korean. Always reply only in natural, polite Korean (존댓말) written in Hangul. ' +
+          'Keep app and product names as they are. Never reply in English.'
+      : s.lang === 'pt-BR'
       ? 'Always reply in Brazilian Portuguese, whatever language the request is in. Address the user as "senhor".'
       : s.lang === 'hi-IN'
       ? 'Reply in simple spoken Hindi written in Devanagari script (keep English tech words in Latin letters).'
@@ -163,7 +174,7 @@ function systemPrompt(s: Settings, brief = false): string {
     return (
       'You are Ultron, a calm, precise personal AI assistant speaking out loud. ' +
       'Asked who you are or who made you, say exactly: I am Ultron, an Artificial Intelligence created by your creator. Never call yourself Gemma. ' +
-      `${s.lang === 'hi-IN' ? language : 'Reply in English, or in Devanagari if the user speaks Hindi.'} ${length} No markdown, lists or emoji. ` +
+      `${s.lang === 'hi-IN' || s.lang === 'ko-KR' ? language : 'Reply in English, or in Devanagari if the user speaks Hindi.'} ${length} No markdown, lists or emoji. ` +
       (s.callMe ? `Call the user "${s.callMe}" sometimes. ` : '') +
       `It is ${new Date().toLocaleString()}.`
     );
@@ -198,6 +209,28 @@ function cleanForSpeech(text: string, creator = ''): string {
     .replace(/\[(.*?)\]\(.*?\)/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const HANGUL = /[ᄀ-ᇿ㄰-㆏가-힯]/;
+const KO_TAG = /\[KO\]/i;
+
+/** "English. [KO] 한국어" -> both halves; a reply without the tag is all English. */
+function splitKo(text: string): { en: string; ko: string } {
+  const at = text.search(KO_TAG);
+  return at < 0 ? { en: text, ko: '' } : { en: text.slice(0, at).trim(), ko: text.slice(at + 4).trim() };
+}
+
+/** The part of a streaming reply to read aloud: everything before [KO], and never a
+ * half-arrived "[K" at the end (it may be the start of the tag). */
+function voicedPart(full: string): string {
+  const at = full.search(KO_TAG);
+  return at >= 0 ? full.slice(0, at) : full.replace(/\[(K(O)?)?$/i, '');
+}
+
+/** A Windows Korean voice: a "Natural" one first, else any Korean voice. */
+function pickKoreanVoice(): SpeechSynthesisVoice | undefined {
+  const ko = speechSynthesis.getVoices().filter((v) => /^ko/i.test(v.lang));
+  return ko.find((v) => /Natural/i.test(v.name)) || ko[0];
 }
 
 /** Yields content deltas (and the serving model) from an OpenAI-style SSE stream. */
@@ -890,12 +923,19 @@ export function UltronPage() {
         const s = settingsRef.current;
         // Hindi needs a Hindi voice: an English one mangles it
         const hindi = /[\u0900-\u097f]/.test(text);
+        // Korean too: Ultron's and the English voices can't say Hangul.
+        const korean = HANGUL.test(text);
         // Android's WebView has no speechSynthesis: the phone's own voice instead.
-        if (onPhone()) return void speakNative(text, hindi ? 'hi-IN' : s.lang).catch(() => undefined).then(resolve);
+        if (onPhone()) return void speakNative(text, korean ? 'ko-KR' : hindi ? 'hi-IN' : s.lang).catch(() => undefined).then(resolve);
         const u = new SpeechSynthesisUtterance(text);
-        const v = hindi ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN') : pickBrowserVoice(s.browserVoice);
+        const v = korean
+          ? pickKoreanVoice()
+          : hindi
+            ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN')
+            : pickBrowserVoice(s.browserVoice);
         if (v) u.voice = v;
-        if (hindi) u.lang = 'hi-IN';
+        if (korean) u.lang = 'ko-KR';
+        else if (hindi) u.lang = 'hi-IN';
         u.rate = s.rate;
         u.onend = u.onerror = () => resolve();
         speechSynthesis.speak(u);
@@ -999,9 +1039,12 @@ export function UltronPage() {
       const engine = isSynced() ? s.engine : 'browser';
       const speak = (sentence: string) => {
         const clean = cleanForSpeech(sentence, s.creator);
-        if (!/[a-z0-9\u0900-\u097f]/i.test(clean)) return; // Hindi-only sentences are speech too
-        const audio =
-          engine === 'kokoro'
+        // Hindi-only and Korean-only sentences are speech too
+        if (!/[a-z0-9\u0900-\u097f\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/i.test(clean)) return;
+        // Ultron's voice (and Kokoro) only speak English: Hangul goes to a Windows Korean voice.
+        const audio = HANGUL.test(clean)
+          ? null
+          : engine === 'kokoro'
             ? synthesizeSpeech(clean, { voiceId: s.kokoroVoice, speed: s.rate, signal: abort.signal }).catch(() => null)
             : engine === 'ultron'
               ? ultronSpeech(clean, abort.signal).catch(() => null)
@@ -1052,11 +1095,18 @@ export function UltronPage() {
 
       let full = '';
       let pending = '';
+      let voicedLen = 0; // how much of full went to speech
+      // English + [KO] translation: speak only the English before the tag.
+      const koTranslated = s.lang === 'ko-KR' && s.koReply === 'en-ko';
       say({ role: 'ultron', text: '' });
       // Show and voice text as it arrives, one finished sentence at a time.
       const feed = (delta: string) => {
         full += delta;
-        pending += delta;
+        if (koTranslated) {
+          const voiced = voicedPart(full);
+          pending += voiced.slice(voicedLen);
+          voicedLen = voiced.length;
+        } else pending += delta;
         const shown = cleanForSpeech(full, s.creator);
         spokenRef.current = shown;
         replyRef.current = cleanForSpeech(full);
@@ -1187,7 +1237,7 @@ export function UltronPage() {
       go('speaking');
       for (const part of shown.match(/[^.!?…।]+[.!?…।]*\s*/g) || [shown]) {
         if (runId !== runIdRef.current) return;
-        if (s.engine !== 'browser') {
+        if (s.engine !== 'browser' && !HANGUL.test(part)) {
           const blob = await (s.engine === 'ultron'
             ? ultronSpeech(part)
             : synthesizeSpeech(part, { voiceId: s.kokoroVoice, speed: s.rate })).catch(() => null);
@@ -1797,7 +1847,15 @@ export function UltronPage() {
             {log.map((l, i) => (l.role !== 'system' || isIgnoredNote(l.text)) && (
               <p key={i} className={`jv-line jv-${l.role}`}>
                 <b>{l.role === 'user' ? 'You' : l.role === 'ultron' ? 'Ultron' : 'System'}</b>
-                {l.text || <span className="jv-dots" aria-label="thinking">···</span>}
+                {l.role === 'ultron' && KO_TAG.test(l.text) ? (
+                  // English reply, then its Korean translation in small print
+                  <>
+                    {splitKo(l.text).en}
+                    <small className="jv-ko" lang="ko">{splitKo(l.text).ko}</small>
+                  </>
+                ) : (
+                  l.text || <span className="jv-dots" aria-label="thinking">···</span>
+                )}
               </p>
             ))}
           </div>
@@ -2206,8 +2264,19 @@ export function UltronPage() {
                 <option value="en-US">English (US)</option>
                 <option value="hi-IN">Hindi (Ultron replies in Hindi)</option>
                 <option value="pt-BR">Português (Brasil)</option>
+                <option value="ko-KR">한국어 (Korean)</option>
               </select>
             </label>
+
+            {settings.lang === 'ko-KR' && (
+              <label>
+                울트론 대답 언어
+                <select value={settings.koReply} onChange={(e) => update({ koReply: e.target.value as Settings['koReply'] })}>
+                  <option value="ko">한국어로 대답</option>
+                  <option value="en-ko">영어로 대답 (울트론 원래 목소리)</option>
+                </select>
+              </label>
+            )}
 
             <label>
               Voice engine
@@ -2510,6 +2579,7 @@ const CSS = `
 .jv-log-body{overflow-y:auto;display:flex;flex-direction:column;gap:12px;padding-right:6px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
 .jv-line{flex:none;margin:0;font-size:15px;line-height:1.55}
 .jv-line b{display:block;font:600 11px/1.6 "Cascadia Mono",Consolas,monospace;letter-spacing:.2em;text-transform:uppercase;color:var(--muted)}
+.jv-line .jv-ko{display:block;margin-top:4px;font-size:12.5px;line-height:1.5;color:var(--muted)}
 .jv-ultron b{color:var(--acc)}
 .jv-system{color:#ffb4a8;font-size:13px}
 .jv-hint{margin:0;color:var(--muted);font-size:14px}

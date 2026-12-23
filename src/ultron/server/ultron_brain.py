@@ -77,6 +77,9 @@ PROVIDERS = {  # name: (OpenAI-compatible base URL, key name, default model)
 }
 
 
+_NVIDIA_API = "integrate.api.nvidia.com"
+
+
 def _endpoint(model: str) -> tuple[str, dict[str, str], str]:
     """(chat URL, headers, model): OmniRoute, or the provider ULTRON_PROVIDER names."""
     name = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
@@ -700,7 +703,9 @@ def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
     if _skip_dead_omniroute(url, headers):
         return _local(messages)
     body: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": 700}
-    if not headers:  # OmniRoute; providers differ on reasoning_effort, so only there
+    # OmniRoute; providers differ on reasoning_effort, so only there and on NVIDIA's API,
+    # where Nemotron otherwise spends the whole reply thinking and answers nothing
+    if not headers or _NVIDIA_API in url:
         body["reasoning_effort"] = "none"
     if tools:
         body["tools"] = _tools()
@@ -751,8 +756,9 @@ def _chat_stream(  # -> Generator[str, None, dict]
         "stream": True,
         "tools": _tools(own_browser),
     }
-    if headers:  # a provider directly: some reject reasoning_effort
-        body.pop("reasoning_effort")
+    if headers:  # a provider directly: some reject reasoning_effort (NVIDIA's takes it)
+        if _NVIDIA_API not in url:
+            body.pop("reasoning_effort")
         # OpenAI's GPT-6 and Claude's new models refuse a temperature
         if "api.openai.com" in url or "api.anthropic.com" in url:
             body.pop("temperature")
@@ -1648,6 +1654,22 @@ def _prefetch(conv: str, said: str, recent: str = "") -> str | None:
     return None
 
 
+# The HUD's Korean "reply in English" setting asks for English, then a [KO] line with a
+# Korean translation. After tool rounds the model forgets it, so say it again last.
+_KO_FORMAT = (
+    "Reminder for your answer: reply in English first. Then, on a new line, write [KO] "
+    "followed by a natural Korean translation of your whole reply in Hangul, in polite "
+    "speech (존댓말). Only the English is read aloud."
+)
+
+
+def _wants_ko_format(messages: list[dict[str, Any]]) -> bool:
+    return any(
+        m.get("role") == "system" and "[KO]" in str(m.get("content") or "")
+        for m in messages
+    )
+
+
 def reply_stream(conv: str, messages: list[dict[str, Any]]):
     """Answer the conversation, yielding text as it is generated."""
     for item in reply_events(conv, messages):
@@ -1776,6 +1798,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             )
             + "); never say it's done without a tool doing it.",
         }
+    )
+    ko_note = (
+        {"role": "system", "content": _KO_FORMAT} if _wants_ko_format(messages) else None
     )
     nudged = shown = checked = False
     rounds = 0
@@ -1938,6 +1963,10 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             convo.append(
                 {"role": "tool", "tool_call_id": call.get("id", ""), "content": result}
             )
+        if ko_note is not None:
+            # once, right before the next answer: drop the copy from an earlier round
+            convo = [m for m in convo if m is not ko_note]
+            convo.append(ko_note)
         if conv in _DRAFTS:
             # Read the draft back from code, not the model: what the user
             # approves is exactly what would be sent (no paraphrased recipient).
