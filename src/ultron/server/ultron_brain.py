@@ -373,31 +373,107 @@ _WMO = {
 }
 
 
-def get_weather(location: str) -> dict[str, Any]:
-    location = str(location or "").strip()[:100]
-    if not location:
-        return {"error": "No location given"}
-    geo = httpx.get(
-        "https://geocoding-api.open-meteo.com/v1/search",
-        params={"name": location, "count": 1, "language": "en"},
-        timeout=15,
-    ).json()
-    if not geo.get("results"):
-        return {"error": f"Place not found: {location}"}
-    place = geo["results"][0]
-    wx = httpx.get(
+_GEOCODER = "https://geocoding-api.open-meteo.com/v1/search"
+# Each weather question took ~2 s in two fresh HTTPS calls (place, then forecast):
+# one kept-alive client, places remembered, forecasts reused for 10 minutes.
+_WX_HTTP = httpx.Client(timeout=15)
+_PLACE_CACHE: dict[str, dict[str, Any] | None] = {}
+_FORECAST_CACHE: dict[tuple[float, float], tuple[float, dict[str, Any]]] = {}
+_FORECAST_SECONDS = 600
+# Hangul weather words, so a Korean reply needn't translate (it once said "드리zzle").
+_WMO_KO = {
+    "clear": "맑음",
+    "mainly clear": "대체로 맑음",
+    "partly cloudy": "구름 조금",
+    "overcast": "흐림",
+    "fog": "안개",
+    "light drizzle": "약한 이슬비",
+    "drizzle": "이슬비",
+    "heavy drizzle": "강한 이슬비",
+    "light rain": "약한 비",
+    "rain": "비",
+    "heavy rain": "강한 비",
+    "light snow": "약한 눈",
+    "snow": "눈",
+    "heavy snow": "많은 눈",
+    "rain showers": "소나기",
+    "violent rain showers": "강한 소나기",
+    "thunderstorm": "뇌우",
+    "thunderstorm with hail": "우박을 동반한 뇌우",
+    "unknown": "알 수 없음",
+}
+
+
+def _geocode_uncached(location: str) -> dict[str, Any] | None:
+    from ultron.server import korean_places
+
+    if korean_places.HANGUL.search(location):
+        for name, lang in korean_places.candidates(location):
+            hits = (
+                _WX_HTTP.get(
+                    _GEOCODER,
+                    params={"name": name, "count": 10, "language": lang, "countryCode": "KR"},
+                ).json().get("results")
+                or []
+            )
+            if lang == "ko":  # Korean names also match hamlets: only a populated place
+                hits = [p for p in hits if p.get("population")]
+            if hits:
+                return max(hits, key=lambda p: p.get("population") or 0)
+        return None
+    geo = _WX_HTTP.get(_GEOCODER, params={"name": location, "count": 1, "language": "en"}).json()
+    return (geo.get("results") or [None])[0]
+
+
+def _geocode(location: str) -> dict[str, Any] | None:
+    """The place to report on: Hangul names through korean_places, inside Korea."""
+    key = location.casefold()
+    if key not in _PLACE_CACHE:
+        _PLACE_CACHE[key] = _geocode_uncached(location)
+    return _PLACE_CACHE[key]
+
+
+def _forecast(lat: float, lon: float) -> dict[str, Any]:
+    hit = _FORECAST_CACHE.get((lat, lon))
+    if hit and time.time() - hit[0] < _FORECAST_SECONDS:
+        return hit[1]
+    wx = _WX_HTTP.get(
         "https://api.open-meteo.com/v1/forecast",
         params={
-            "latitude": place["latitude"],
-            "longitude": place["longitude"],
+            "latitude": lat,
+            "longitude": lon,
             "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
             "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
             "timezone": "auto",
             "forecast_days": 2,
         },
-        timeout=15,
     ).json()
+    if "current" in wx:
+        _FORECAST_CACHE[(lat, lon)] = (time.time(), wx)
+    return wx
+
+
+def get_weather(location: str) -> dict[str, Any]:
+    from ultron.server import korean_places
+
+    location = str(location or "").strip()[:100]
+    if not location:
+        return {"error": "No location given"}
+    place = _geocode(location)
+    if not place:
+        _PLACE_CACHE.pop(location.casefold(), None)  # a network blip: ask again next time
+        # the model filled the gap with made-up weather when this said less
+        return {
+            "error": f"Place not found: {location}. Tell the user you couldn't find it "
+            "and ask for a nearby city; never guess the weather."
+        }
+    wx = _forecast(place["latitude"], place["longitude"])
     cur, day = wx.get("current", {}), wx.get("daily", {})
+    sky = (
+        (lambda s: _WMO_KO.get(s, s))
+        if korean_places.HANGUL.search(location)
+        else (lambda s: s)
+    )
     return {
         "place": f"{place.get('name')}, {place.get('admin1', '')}, {place.get('country', '')}".replace(
             ", ,", ","
@@ -407,7 +483,7 @@ def get_weather(location: str) -> dict[str, Any]:
             "feels_like_c": cur.get("apparent_temperature"),
             "humidity_pct": cur.get("relative_humidity_2m"),
             "wind_kmh": cur.get("wind_speed_10m"),
-            "sky": _WMO.get(cur.get("weather_code"), "unknown"),
+            "sky": sky(_WMO.get(cur.get("weather_code"), "unknown")),
         },
         "today": {
             "max_c": (day.get("temperature_2m_max") or [None])[0],
@@ -417,7 +493,7 @@ def get_weather(location: str) -> dict[str, Any]:
         "tomorrow": {
             "max_c": (day.get("temperature_2m_max") or [None, None])[1],
             "min_c": (day.get("temperature_2m_min") or [None, None])[1],
-            "sky": _WMO.get((day.get("weather_code") or [None, None])[1], "unknown"),
+            "sky": sky(_WMO.get((day.get("weather_code") or [None, None])[1], "unknown")),
         },
     }
 
@@ -1647,6 +1723,14 @@ def _prefetch(conv: str, said: str, recent: str = "") -> str | None:
             m.group(1),
             flags=re.I,
         ).strip(" ,")
+        if place:
+            return _run_tool(conv, "get_weather", {"location": place}, said)
+    from ultron.server import korean_places
+
+    # Korean: "서울 날씨 어때?" (no place named: the home city, if one is set)
+    place = korean_places.weather_place(ask)
+    if place is not None:
+        place = place or os.environ.get("ULTRON_HOME_CITY", "").strip()
         if place:
             return _run_tool(conv, "get_weather", {"location": place}, said)
     if len(ask.split()) >= 2 and _LIVE_Q.search(ask) and not _PERSONAL.search(ask):

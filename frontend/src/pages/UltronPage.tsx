@@ -70,6 +70,7 @@ type Settings = {
   lang: 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN' | 'pt-BR' | 'ko-KR';
   // Only with lang ko-KR: 'ko' = answer in Korean, 'en-ko' = English (Ultron's voice) + [KO] translation
   koReply: 'ko' | 'en-ko';
+  koVoice: 'male' | 'female'; // the voice that reads Hangul
   engine: 'ultron' | 'browser' | 'kokoro';
   browserVoice: string; // '' = best British voice available
   kokoroVoice: string;
@@ -91,6 +92,7 @@ const DEFAULTS: Settings = {
   ears: 'browser',
   lang: 'en-IN',
   koReply: 'ko',
+  koVoice: 'male',
   engine: 'ultron',
   browserVoice: '',
   kokoroVoice: 'bm_george',
@@ -227,9 +229,15 @@ function voicedPart(full: string): string {
   return at >= 0 ? full.slice(0, at) : full.replace(/\[(K(O)?)?$/i, '');
 }
 
-/** A Windows Korean voice: a "Natural" one first, else any Korean voice. */
-function pickKoreanVoice(): SpeechSynthesisVoice | undefined {
-  const ko = speechSynthesis.getVoices().filter((v) => /^ko/i.test(v.lang));
+// Edge's Korean voices by name: InJoon, Hyunsu... are men; SunHi, Heami... women.
+const KO_MALE = /InJoon|Hyunsu|BongJin|GookMin|Jihun/i;
+
+/** A Korean voice of that kind, a "Natural" one first. Windows itself only has Heami
+ * (a woman): with no man's voice here, male gives undefined (the PC's voice reads it). */
+function pickKoreanVoice(kind: Settings['koVoice']): SpeechSynthesisVoice | undefined {
+  const ko = speechSynthesis
+    .getVoices()
+    .filter((v) => /^ko/i.test(v.lang) && KO_MALE.test(v.name) === (kind === 'male'));
   return ko.find((v) => /Natural/i.test(v.name)) || ko[0];
 }
 
@@ -761,6 +769,7 @@ export function UltronPage() {
     let failed = false;
     let retryMs = 0;
     let timer: number | undefined;
+    let waitMs = settingsRef.current.pauseMs; // the silence the timer waited out
     let uttFrom = -1; // where this sentence starts in the mic ring buffer
     const commit = () => {
       timer = undefined;
@@ -780,7 +789,7 @@ export function UltronPage() {
       // No mic audio for this sentence still asks the server (#81).
       const check =
         ring && from >= 0
-          ? isOwnerVoice(ring, from, ring.pos - ring.rate * (settingsRef.current.pauseMs / 1000 - 0.3))
+          ? isOwnerVoice(ring, from, ring.pos - ring.rate * Math.max(0, waitMs / 1000 - 0.3))
           : checkNoAudio();
       void check.then((v) =>
         v.owner ? heardRef.current(said) : setLog((l) => [...l, { role: 'system', text: ignoredNote(said, v) }]),
@@ -814,7 +823,11 @@ export function UltronPage() {
         if (STOP_WORDS.test(live) || isBargeIn(live, spokenRef.current)) bargeRef.current();
       }
       window.clearTimeout(timer);
-      timer = window.setTimeout(commit, settingsRef.current.pauseMs);
+      // Korean: the recognizer marks a sentence final only after its own pause, so
+      // waiting the full pauseMs on top made every answer ~1.6 s late.
+      const st = settingsRef.current;
+      waitMs = st.lang === 'ko-KR' && !interim ? Math.min(st.pauseMs, 700) : st.pauseMs;
+      timer = window.setTimeout(commit, waitMs);
     };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     r.onerror = (e: any) => {
@@ -929,7 +942,7 @@ export function UltronPage() {
         if (onPhone()) return void speakNative(text, korean ? 'ko-KR' : hindi ? 'hi-IN' : s.lang).catch(() => undefined).then(resolve);
         const u = new SpeechSynthesisUtterance(text);
         const v = korean
-          ? pickKoreanVoice()
+          ? pickKoreanVoice(s.koVoice) || pickKoreanVoice(s.koVoice === 'male' ? 'female' : 'male') // any Korean voice beats an English one
           : hindi
             ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN')
             : pickBrowserVoice(s.browserVoice);
@@ -1041,9 +1054,12 @@ export function UltronPage() {
         const clean = cleanForSpeech(sentence, s.creator);
         // Hindi-only and Korean-only sentences are speech too
         if (!/[a-z0-9\u0900-\u097f\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/i.test(clean)) return;
-        // Ultron's voice (and Kokoro) only speak English: Hangul goes to a Windows Korean voice.
+        // Ultron's voice (and Kokoro) only speak English: Hangul goes to a Korean voice, the
+        // browser's (Edge has InJoon, a man) or else the PC's (edge-tts InJoon, ultron_voice.py).
         const audio = HANGUL.test(clean)
-          ? null
+          ? !onPhone() && !pickKoreanVoice(s.koVoice) && isSynced()
+            ? ultronSpeech(clean, abort.signal).catch(() => null)
+            : null
           : engine === 'kokoro'
             ? synthesizeSpeech(clean, { voiceId: s.kokoroVoice, speed: s.rate, signal: abort.signal }).catch(() => null)
             : engine === 'ultron'
@@ -1054,7 +1070,8 @@ export function UltronPage() {
           const blob = await audio;
           if (runId !== runIdRef.current) return;
           if (phaseRef.current !== 'speaking') go('speaking');
-          if (engine !== 'browser' && blob) await playKokoro(blob, runId);
+          // blob is null for the browser engine, except Korean read by the PC's voice
+          if (blob) await playKokoro(blob, runId);
           else await playBrowser(clean, runId);
         });
       };
@@ -2274,6 +2291,16 @@ export function UltronPage() {
                 <select value={settings.koReply} onChange={(e) => update({ koReply: e.target.value as Settings['koReply'] })}>
                   <option value="ko">한국어로 대답</option>
                   <option value="en-ko">영어로 대답 (울트론 원래 목소리)</option>
+                </select>
+              </label>
+            )}
+
+            {settings.lang === 'ko-KR' && (
+              <label>
+                한국어 목소리
+                <select value={settings.koVoice} onChange={(e) => update({ koVoice: e.target.value as Settings['koVoice'] })}>
+                  <option value="male">남성 (InJoon)</option>
+                  <option value="female">여성 (SunHi · Heami)</option>
                 </select>
               </label>
             )}

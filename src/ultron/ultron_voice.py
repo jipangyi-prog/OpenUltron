@@ -26,6 +26,11 @@ HINDI_VOICE = os.environ.get("ULTRON_HINDI_VOICE", languages.get("hi")["tts_voic
 # way, and the Hindi voice reads it far better (Whisper check: 0.97 vs 0.78 match).
 # ponytail: a word list, not a language model; grow it from what Ultron actually says.
 _HINGLISH = set(languages.get("hi")["latin_words"])
+# Hangul: English voices skip it. InJoon is a man, like Ultron; a lighter effect keeps
+# Korean clear (ULTRON_KOREAN_FX, same scale as ULTRON_FX).
+KOREAN_VOICE = os.environ.get("ULTRON_KOREAN_VOICE", "ko-KR-InJoonNeural")
+KOREAN_FX = float(os.environ.get("ULTRON_KOREAN_FX", "0.4"))
+_HANGUL = re.compile(r"[ᄀ-ᇿ㄰-㆏가-힯]")
 
 
 def is_hindi(text: str) -> bool:
@@ -82,11 +87,19 @@ def synth(text: str, voice: str | None = None) -> tuple[np.ndarray, int]:
     import edge_tts
     import soundfile as sf
 
+    korean = bool(_HANGUL.search(text))
+    if korean:
+        voice = voice if voice and voice.startswith("ko-") else KOREAN_VOICE
+    elif is_hindi(text):
+        voice = HINDI_VOICE
+    else:
+        voice = voice or VOICE
+
     async def grab() -> bytes:
         buf = b""
         async for chunk in edge_tts.Communicate(
             text,
-            HINDI_VOICE if is_hindi(text) else voice or VOICE,
+            voice,
             rate=RATE,
             pitch=PITCH,
         ).stream():
@@ -95,7 +108,7 @@ def synth(text: str, voice: str | None = None) -> tuple[np.ndarray, int]:
         return buf
 
     data, sr = sf.read(io.BytesIO(asyncio.run(grab())), dtype="float32")
-    return fx(data, sr), sr
+    return fx(data, sr, KOREAN_FX if korean else None), sr
 
 
 def wav_bytes(
