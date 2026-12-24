@@ -1747,11 +1747,34 @@ _KO_FORMAT = (
 )
 
 
+# The "reply in Korean" setting: the last instructions before an answer (the request
+# restated, live data, tool results) are English, and the model let English phrases
+# into the Korean ("...맑습니다. skies are cloudy."). Say it again, last.
+_KO_ONLY = (
+    "Reminder for your answer: write it only in natural, polite Korean (존댓말) in "
+    "Hangul. Put any English from the data, the tools or these notes into Korean too "
+    "(weather words, place names, units in words). Keep only app and product names as "
+    "they are. No English words or sentences."
+)
+
+
 def _wants_ko_format(messages: list[dict[str, Any]]) -> bool:
     return any(
         m.get("role") == "system" and "[KO]" in str(m.get("content") or "")
         for m in messages
     )
+
+
+def _ko_note(messages: list[dict[str, Any]]) -> dict[str, str] | None:
+    """The Korean reminder for the HUD's Korean settings, or None."""
+    if _wants_ko_format(messages):
+        return {"role": "system", "content": _KO_FORMAT}
+    if any(
+        m.get("role") == "system" and "Never reply in English" in str(m.get("content") or "")
+        for m in messages
+    ):
+        return {"role": "system", "content": _KO_ONLY}
+    return None
 
 
 def reply_stream(conv: str, messages: list[dict[str, Any]]):
@@ -1883,9 +1906,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             + "); never say it's done without a tool doing it.",
         }
     )
-    ko_note = (
-        {"role": "system", "content": _KO_FORMAT} if _wants_ko_format(messages) else None
-    )
+    ko_note = _ko_note(messages)
+    if ko_note is not None:
+        convo.append(ko_note)  # also before a first answer with no tools
     nudged = shown = checked = False
     rounds = 0
     # Repeat guard + checked "done" (from Open Skydive): PC actions whose result said

@@ -112,3 +112,50 @@ def _split(body: str, mark: str) -> tuple[str, list[dict]]:
         frames.append(json.loads(line))
         text.append(tail)
     return "".join(text), frames
+
+
+KO_ONLY = {
+    "role": "system",
+    "content": "The user speaks Korean. Always reply only in natural, polite Korean. "
+    "Never reply in English.",
+}
+KO_FORMAT = {"role": "system", "content": "Reply in English, then a [KO] line."}
+
+
+@pytest.mark.parametrize(
+    ("setting", "note", "rounds"),
+    [
+        (KO_ONLY, ultron_brain._KO_ONLY, 0),
+        (KO_ONLY, ultron_brain._KO_ONLY, 2),
+        (KO_FORMAT, ultron_brain._KO_FORMAT, 0),
+        (KO_FORMAT, ultron_brain._KO_FORMAT, 2),
+    ],
+)
+def test_korean_reminder_is_last_before_every_answer(brain, monkeypatch, setting, note, rounds):
+    seen = []
+    script = _script(rounds)
+
+    def chat_stream(convo, *a, **k):
+        seen.append(list(convo))
+        return (yield from script(convo, *a, **k))
+
+    monkeypatch.setattr(brain, "_chat_stream", chat_stream)
+    list(brain.reply_events("t", [setting, *MSGS]))
+    assert len(seen) == rounds + 1
+    for convo in seen:
+        assert convo[-1]["role"] == "system" and convo[-1]["content"] == note
+        assert sum(m.get("content") == note for m in convo) == 1
+
+
+def test_no_korean_reminder_in_english(brain, monkeypatch):
+    seen = []
+    script = _script(1)
+
+    def chat_stream(convo, *a, **k):
+        seen.append(list(convo))
+        return (yield from script(convo, *a, **k))
+
+    monkeypatch.setattr(brain, "_chat_stream", chat_stream)
+    list(brain.reply_events("t", MSGS))
+    notes = (ultron_brain._KO_ONLY, ultron_brain._KO_FORMAT)
+    assert not any(m.get("content") in notes for convo in seen for m in convo)
